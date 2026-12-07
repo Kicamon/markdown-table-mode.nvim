@@ -19,10 +19,10 @@ local opt = {
     '*.md',
   },
   options = {
-    insert = true,              -- when typing "|"
-    insert_leave = true,        -- when leaving insert
+    insert = true, -- when typing "|"
+    insert_leave = true, -- when leaving insert
     pad_separator_line = false, -- add space in separator line
-    align_style = 'default',    -- default, left, center, right
+    align_style = 'default', -- default, left, center, right
   },
 }
 
@@ -43,18 +43,23 @@ local function check_line_is_table(line_number)
 end
 
 local function line_to_cells(line)
-  local table_cells = {}
-  local cell_buffer = ''
-  for cell in line:gmatch('([^|]+)%|') do
-    if cell:sub(-1) == '\\' then
-      cell_buffer = cell_buffer .. cell .. '|'
+  local body = line:match('^%s*|(.*)|%s*$') or line
+
+  local cells, start, i = {}, 1, 1
+  while i <= #body do
+    local char = body:sub(i, i)
+    if char == '\\' then
+      i = i + 2
+    elseif char == '|' then
+      cells[#cells + 1] = body:sub(start, i - 1):match('^%s*(.-)%s*$')
+      start, i = i + 1, i + 1
     else
-      cell = (cell_buffer .. cell):match('^%s*(.-)%s*$')
-      table.insert(table_cells, cell)
-      cell_buffer = ''
+      i = i + 1
     end
   end
-  return table_cells
+  cells[#cells + 1] = body:sub(start):match('^%s*(.-)%s*$')
+
+  return cells
 end
 
 local function format_cell(cell, width)
@@ -113,7 +118,7 @@ local function get_table_infos()
   local table_infos = {}
   local cursor_pos = api.nvim_win_get_cursor(0)
   table_infos.table_start_line_number, table_infos.table_end_line_number =
-      find_table_range(cursor_pos, -1), find_table_range(cursor_pos, 1)
+    find_table_range(cursor_pos, -1), find_table_range(cursor_pos, 1)
   table_infos.current_table = api.nvim_buf_get_lines(
     0,
     table_infos.table_start_line_number - 1,
@@ -163,7 +168,8 @@ local function add_new_col(table_infos)
   end
 
   if #table_infos.cells == 1 or #table_infos.cells[2] < #table_infos.cells[1] then
-    table_infos.current_table[2] = table_infos.current_table[2] .. alignment[opt.options.align_style]
+    table_infos.current_table[2] = table_infos.current_table[2]
+      .. alignment[opt.options.align_style]
     for i = 3, #table_infos.current_table do
       table_infos.current_table[i] = table_infos.current_table[i] .. '  |'
     end
@@ -200,7 +206,7 @@ local function format_markdown_table_lines()
   api.nvim_buf_set_lines(0, cursor_pos[1] - 1, cursor_pos[1], true, { current_line })
 
   if current_line:sub(cursor_pos[2], cursor_pos[2]) == '\\' then
-    api.nvim_win_set_cursor(0, {cursor_pos[1], cursor_pos[2] + 1})
+    api.nvim_win_set_cursor(0, { cursor_pos[1], cursor_pos[2] + 1 })
     return
   end
 
@@ -256,7 +262,9 @@ local function setup(opts)
     else
       final(acid)
     end
-  end, {})
+  end, {
+    desc = 'Markdown table mode',
+  })
   api.nvim_create_autocmd('BufEnter', {
     pattern = opt.filetype,
     callback = function()
