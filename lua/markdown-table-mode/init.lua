@@ -23,6 +23,7 @@ local opt = {
     '*.md',
   },
   options = {
+    auto_start = false, -- start the plugin automatically in markdown buffers
     insert = true, -- when typing "|"
     insert_leave = true, -- when leaving insert
     pad_separator_line = false, -- add space in separator line
@@ -37,13 +38,21 @@ local function table_insert(tab, cell, num)
   return tab
 end
 
-local function add_char_inline(line, char, pos)
-  return line:sub(1, pos) .. char .. line:sub(pos + 1)
-end
-
 local function check_line_is_table(line_number)
   local line = ffi.string(ffi.C.ml_get(line_number))
   return string.match(line, '^%s*|.*|%s*$')
+end
+
+local function is_separator(cells)
+  if not cells or #cells == 0 then
+    return false
+  end
+  for _, c in ipairs(cells) do
+    if c == '' or not (c:match('^:?%-*:?$') or c == '::') then
+      return false
+    end
+  end
+  return true
 end
 
 local function line_to_cells(line)
@@ -131,12 +140,18 @@ local function get_table_infos(line)
   local cursor_pos = line and { line, 0 } or api.nvim_win_get_cursor(0)
   table_infos.table_start_line_number, table_infos.table_end_line_number =
     find_table_range(cursor_pos, -1), find_table_range(cursor_pos, 1)
+  if table_infos.table_start_line_number > table_infos.table_end_line_number then
+    return nil
+  end
   table_infos.current_table = api.nvim_buf_get_lines(
     0,
     table_infos.table_start_line_number - 1,
     table_infos.table_end_line_number,
     true
   )
+  if not table_infos.current_table[1] then
+    return nil
+  end
   table_infos.indent = table_infos.current_table[1]:match('^(%s*)') or ''
   table_infos.cells = table_to_cells(table_infos.current_table)
   table_infos.max_cells_width = get_max_cells_width(table_infos.cells)
@@ -178,7 +193,7 @@ local function cells_to_table(cells, max_cells_width, indent)
       line = format_separator_line(cells[i], max_cells_width, indent)
     else
       for j = 1, #cells[i] do
-        line = line .. format_cell(cells[i][j], max_cells_width[j], j) .. '|'
+        line = line .. format_cell(cells[i][j], max_cells_width[j] or 0, j) .. '|'
       end
     end
     table.insert(lines, line)
@@ -216,6 +231,9 @@ local function format_markdown_table(line)
     return
   end
   local table_infos = get_table_infos(line)
+  if not table_infos or not is_separator(table_infos.cells[2]) then
+    return
+  end
   local lines = cells_to_table(table_infos.cells, table_infos.max_cells_width, table_infos.indent)
   api.nvim_buf_set_lines(
     0,
@@ -230,8 +248,6 @@ end
 local function format_markdown_table_lines()
   local current_line = api.nvim_get_current_line()
   local cursor_pos = api.nvim_win_get_cursor(0)
-  current_line = add_char_inline(current_line, '|', cursor_pos[2])
-  api.nvim_buf_set_lines(0, cursor_pos[1] - 1, cursor_pos[1], true, { current_line })
 
   if current_line:sub(cursor_pos[2], cursor_pos[2]) == '\\' then
     api.nvim_win_set_cursor(0, { cursor_pos[1], cursor_pos[2] + 1 })
@@ -240,7 +256,12 @@ local function format_markdown_table_lines()
 
   if check_line_is_table(fn.line('.')) then
     local table_infos = get_table_infos()
-    if cursor_pos[1] == table_infos.table_start_line_number then
+    if not table_infos then
+      return
+    end
+    if
+      cursor_pos[1] == table_infos.table_start_line_number and is_separator(table_infos.cells[2])
+    then
       add_new_col(table_infos)
     end
     format_markdown_table()
@@ -330,8 +351,13 @@ local function attach(bufnr)
   end
   if opt.options.insert then
     vim.keymap.set('i', '|', function()
-      format_markdown_table_lines()
-    end, { buffer = bufnr })
+      vim.schedule(function()
+        vim.defer_fn(function()
+          format_markdown_table_lines()
+        end, 5)
+      end)
+      return '|'
+    end, { buffer = bufnr, expr = true })
   end
   active_bufs[bufnr] = acid or true
 end
@@ -359,10 +385,29 @@ local function detach_all()
   api.nvim_clear_autocmds({ group = active_group })
 end
 
+local function buf_is_markdown(bufnr)
+  local name = fn.fnamemodify(api.nvim_buf_get_name(bufnr), ':t')
+  if name == '' then
+    return false
+  end
+  for _, pattern in ipairs(opt.filetype) do
+    if fn.match(name, fn.glob2regpat(pattern)) >= 0 then
+      return true
+    end
+  end
+  return false
+end
+
 local function setup(opts)
   detach_all()
   api.nvim_clear_autocmds({ group = group })
+  local top_level_auto_start = opts and opts.auto_start
   opt = vim.tbl_deep_extend('force', opt, opts or {})
+  opt.auto_start = nil
+  if top_level_auto_start ~= nil then
+    opt.options.auto_start = top_level_auto_start
+  end
+  mtm_startup = opt.options.auto_start
 
   api.nvim_create_user_command('Mtm', function(args)
     if args.args == 'all' then
@@ -415,6 +460,13 @@ local function setup(opts)
       active_bufs[ev.buf] = nil
     end,
   })
+
+  if mtm_startup then
+    local bufnr = api.nvim_get_current_buf()
+    if buf_is_markdown(bufnr) then
+      attach(bufnr)
+    end
+  end
 end
 
 return {
