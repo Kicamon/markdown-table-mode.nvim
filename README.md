@@ -2,7 +2,7 @@
 Formats markdown table under cursor when you leave insert mode or input `|`.
 
 ### Screenshot
-![Screenshot](./Screenshot.gif)
+![Screenshot](https://i1.hdslb.com/bfs/new_dyn/cebdabd87fed06332bad9c89c3c13968389928486.gif@1052w_!web-dynamic.avif)
 
 ### Features
 
