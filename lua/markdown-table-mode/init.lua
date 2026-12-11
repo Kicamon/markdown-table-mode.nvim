@@ -1,6 +1,10 @@
 local api, fn, ffi = vim.api, vim.fn, require('ffi')
-local group = api.nvim_create_augroup('MTMgroup', {})
+local group = api.nvim_create_augroup('MTMgroup', { clear = true })
+local active_group = api.nvim_create_augroup('MTMactive', { clear = true })
 local mtm_startup = false
+local active_bufs = {}
+local align_pos = {}
+local subcommands = { 'on', 'off', 'all' }
 
 ffi.cdef([[
   typedef int32_t linenr_T;
@@ -8,10 +12,10 @@ ffi.cdef([[
 ]])
 
 local alignment = {
-  ['default'] = '--|',
-  ['left'] = ':-|',
-  ['center'] = '::|',
-  ['right'] = '-:|',
+  ['default'] = '--',
+  ['left'] = ':-',
+  ['center'] = '::',
+  ['right'] = '-:',
 }
 
 local opt = {
@@ -39,7 +43,7 @@ end
 
 local function check_line_is_table(line_number)
   local line = ffi.string(ffi.C.ml_get(line_number))
-  return string.match(line, '^|.*|$')
+  return string.match(line, '^%s*|.*|%s*$')
 end
 
 local function line_to_cells(line)
@@ -62,9 +66,17 @@ local function line_to_cells(line)
   return cells
 end
 
-local function format_cell(cell, width)
+local function format_cell(cell, width, index)
+  width = width - fn.strdisplaywidth(cell)
   cell = ' ' .. cell .. ' '
-  cell = cell .. string.rep(' ', width - fn.strdisplaywidth(cell) + 2)
+  local pos = align_pos and align_pos[index] or 0
+  if pos <= 1 then
+    cell = cell .. string.rep(' ', width)
+  elseif pos == 2 then
+    cell = string.rep(' ', width) .. cell
+  else
+    cell = string.rep(' ', math.floor(width / 2)) .. cell .. string.rep(' ', math.ceil(width / 2))
+  end
   return cell
 end
 
@@ -114,9 +126,9 @@ local function get_max_cells_width(cells)
   return width
 end
 
-local function get_table_infos()
+local function get_table_infos(line)
   local table_infos = {}
-  local cursor_pos = api.nvim_win_get_cursor(0)
+  local cursor_pos = line and { line, 0 } or api.nvim_win_get_cursor(0)
   table_infos.table_start_line_number, table_infos.table_end_line_number =
     find_table_range(cursor_pos, -1), find_table_range(cursor_pos, 1)
   table_infos.current_table = api.nvim_buf_get_lines(
@@ -125,16 +137,17 @@ local function get_table_infos()
     table_infos.table_end_line_number,
     true
   )
+  table_infos.indent = table_infos.current_table[1]:match('^(%s*)') or ''
   table_infos.cells = table_to_cells(table_infos.current_table)
   table_infos.max_cells_width = get_max_cells_width(table_infos.cells)
   return table_infos
 end
 
-local function format_separator_line(cells, width)
-  local line, bias = '|', opt.options.pad_separator_line
-  for i = 1, #cells do
-    local left_char = cells[i]:sub(1, 1)
-    local right_char = cells[i]:sub(#cells[i])
+local function format_separator_line(cells, width, indent)
+  local line, bias = indent .. '|', opt.options.pad_separator_line
+  for i = 1, #width do
+    local cell = cells[i] or alignment[opt.options.align_style]
+    local left_char, right_char = cell:sub(1, 1), cell:sub(#cell)
     local num = width[i] or 0
     if bias then
       num = num - 2
@@ -146,32 +159,45 @@ local function format_separator_line(cells, width)
   return line
 end
 
-local function cells_to_table(cells, max_cells_width)
+local function align_init(cells, width)
+  align_pos = {}
+  for i = 1, width do
+    local cell = cells[i] or alignment[opt.options.align_style]
+    local left_char, right_char = cell:sub(1, 1), cell:sub(#cell)
+
+    align_pos[i] = (left_char == ':' and 1 or 0) + (right_char == ':' and 2 or 0)
+  end
+end
+
+local function cells_to_table(cells, max_cells_width, indent)
   local lines = {}
+  align_init(cells[2] or {}, #max_cells_width)
   for i = 1, #cells do
-    local line = '|'
+    local line = indent .. '|'
     if i == 2 then
-      line = format_separator_line(cells[i], max_cells_width)
+      line = format_separator_line(cells[i], max_cells_width, indent)
     else
       for j = 1, #cells[i] do
-        line = line .. format_cell(cells[i][j], max_cells_width[j]) .. '|'
+        line = line .. format_cell(cells[i][j], max_cells_width[j], j) .. '|'
       end
     end
     table.insert(lines, line)
   end
+  align_pos = nil
   return lines
 end
 
 local function add_new_col(table_infos)
   if #table_infos.current_table == 1 then
-    table.insert(table_infos.current_table, '|')
+    table.insert(table_infos.current_table, table_infos.indent .. '|')
   end
 
   if #table_infos.cells == 1 or #table_infos.cells[2] < #table_infos.cells[1] then
-    table_infos.current_table[2] = table_infos.current_table[2]
+    table_infos.current_table[2] = table_infos.current_table[2]:gsub('%s+$', '')
       .. alignment[opt.options.align_style]
+      .. '|'
     for i = 3, #table_infos.current_table do
-      table_infos.current_table[i] = table_infos.current_table[i] .. '  |'
+      table_infos.current_table[i] = table_infos.current_table[i]:gsub('%s+$', '') .. '  |'
     end
   end
 
@@ -184,12 +210,13 @@ local function add_new_col(table_infos)
   )
 end
 
-local function format_markdown_table()
-  if not check_line_is_table(fn.line('.')) then
+local function format_markdown_table(line)
+  line = line or fn.line('.')
+  if not check_line_is_table(line) then
     return
   end
-  local table_infos = get_table_infos()
-  local lines = cells_to_table(table_infos.cells, table_infos.max_cells_width)
+  local table_infos = get_table_infos(line)
+  local lines = cells_to_table(table_infos.cells, table_infos.max_cells_width, table_infos.indent)
   api.nvim_buf_set_lines(
     0,
     table_infos.table_start_line_number - 1,
@@ -197,6 +224,7 @@ local function format_markdown_table()
     true,
     lines
   )
+  return table_infos.table_end_line_number
 end
 
 local function format_markdown_table_lines()
@@ -216,19 +244,85 @@ local function format_markdown_table_lines()
       add_new_col(table_infos)
     end
     format_markdown_table()
+    local length = string.len(api.nvim_get_current_line())
+    api.nvim_win_set_cursor(0, { cursor_pos[1], length })
+  else
+    api.nvim_win_set_cursor(0, { cursor_pos[1], cursor_pos[2] + 1 })
   end
-
-  local length = string.len(api.nvim_get_current_line())
-  api.nvim_win_set_cursor(0, { cursor_pos[1], length })
 end
 
-local function init()
-  local acid = nil
+local function is_separator_line(line)
+  return line:match('^%s*|[%s:%-|]+|%s*$') ~= nil and line:find('%-') ~= nil
+end
 
+local function format_markdown_table_all_fallback()
+  local last_line = fn.line('$')
+  local i = 1
+  local fence = nil
+
+  while i <= last_line do
+    local line = ffi.string(ffi.C.ml_get(i))
+    local open_fence = not fence and (line:match('^%s*(```+)') or line:match('^%s*(~~~+)'))
+
+    if open_fence then
+      fence = open_fence
+      i = i + 1
+    elseif fence then
+      local close_fence = line:match('^%s*(' .. fence:sub(1, 1) .. '+)%s*$')
+      if close_fence and #close_fence >= #fence then
+        fence = nil
+      end
+      i = i + 1
+    elseif
+      check_line_is_table(i)
+      and i < last_line
+      and is_separator_line(ffi.string(ffi.C.ml_get(i + 1)))
+    then
+      local end_line = format_markdown_table(i)
+      i = (end_line or i) + 1
+    else
+      i = i + 1
+    end
+  end
+end
+
+local function format_markdown_table_all()
+  local ok, parser = pcall(vim.treesitter.get_parser, 0, 'markdown')
+  local qok, query = false, nil
+  if ok and parser then
+    qok, query = pcall(vim.treesitter.query.parse, 'markdown', '(pipe_table) @table')
+  end
+
+  if not (ok and parser and qok and query) then
+    format_markdown_table_all_fallback()
+    return
+  end
+
+  local starts = {}
+
+  for _, tree in ipairs(parser:parse() or {}) do
+    for _, node in query:iter_captures(tree:root(), 0) do
+      local start_row = node:start() + 1
+      table.insert(starts, start_row)
+    end
+  end
+
+  for _, lnum in ipairs(starts) do
+    format_markdown_table(lnum)
+  end
+end
+
+local function attach(bufnr)
+  bufnr = bufnr or api.nvim_get_current_buf()
+  if not api.nvim_buf_is_valid(bufnr) or active_bufs[bufnr] then
+    return
+  end
+
+  local acid = nil
   if opt.options.insert_leave then
     acid = api.nvim_create_autocmd('InsertLeave', {
-      group = group,
-      pattern = opt.filetype,
+      group = active_group,
+      buffer = bufnr,
       callback = function()
         format_markdown_table()
       end,
@@ -237,48 +331,88 @@ local function init()
   if opt.options.insert then
     vim.keymap.set('i', '|', function()
       format_markdown_table_lines()
-    end, {})
+    end, { buffer = bufnr })
   end
-  return acid
+  active_bufs[bufnr] = acid or true
 end
 
-local function final(acid)
-  if opt.options.insert_leave and acid then
-    pcall(api.nvim_del_autocmd, acid)
+local function detach(bufnr)
+  bufnr = bufnr or api.nvim_get_current_buf()
+  local state = active_bufs[bufnr]
+  if not state then
+    return
   end
-  if opt.options.insert then
-    pcall(vim.keymap.del, 'i', '|', {})
+
+  if type(state) == 'number' then
+    pcall(api.nvim_del_autocmd, state)
   end
+  if opt.options.insert and api.nvim_buf_is_valid(bufnr) then
+    pcall(vim.keymap.del, 'i', '|', { buffer = bufnr })
+  end
+  active_bufs[bufnr] = nil
+end
+
+local function detach_all()
+  for _, bufnr in ipairs(vim.tbl_keys(active_bufs)) do
+    detach(bufnr)
+  end
+  api.nvim_clear_autocmds({ group = active_group })
 end
 
 local function setup(opts)
+  detach_all()
+  api.nvim_clear_autocmds({ group = group })
   opt = vim.tbl_deep_extend('force', opt, opts or {})
-  local acid = nil
-  api.nvim_create_user_command('Mtm', function()
-    mtm_startup = not mtm_startup
-    vim.notify('Markdown table mode ' .. (mtm_startup and 'on' or 'off'))
-    if mtm_startup then
-      acid = init()
+
+  api.nvim_create_user_command('Mtm', function(args)
+    if args.args == 'all' then
+      format_markdown_table_all()
+      return
+    end
+    if args.args == 'on' then
+      mtm_startup = true
+      vim.notify('Markdown table mode on')
+    elseif args.args == 'off' then
+      mtm_startup = false
+      vim.notify('Markdown table mode off')
+    elseif args.args == '' then
+      mtm_startup = not mtm_startup
+      vim.notify('Markdown table mode ' .. (mtm_startup and 'on' or 'off'))
     else
-      final(acid)
+      vim.notify('Unknown Mtm subcommand: ' .. args.args, vim.log.levels.WARN)
+      return
+    end
+    if mtm_startup then
+      attach(api.nvim_get_current_buf())
+    else
+      detach_all()
     end
   end, {
     desc = 'Markdown table mode',
+    nargs = '?',
+    complete = function(arg_lead, cmd_line)
+      local parts = vim.split(cmd_line, '%s+', { trimempty = true })
+      if #parts > 2 or (#parts == 2 and cmd_line:sub(-1) == ' ') then
+        return {}
+      end
+      return vim.tbl_filter(function(item)
+        return vim.startswith(item, arg_lead)
+      end, subcommands)
+    end,
   })
   api.nvim_create_autocmd('BufEnter', {
+    group = group,
     pattern = opt.filetype,
-    callback = function()
+    callback = function(ev)
       if mtm_startup then
-        acid = init()
+        attach(ev.buf)
       end
     end,
   })
-  api.nvim_create_autocmd('BufLeave', {
-    pattern = opt.filetype,
-    callback = function()
-      if mtm_startup then
-        final(acid)
-      end
+  api.nvim_create_autocmd({ 'BufDelete', 'BufWipeout' }, {
+    group = group,
+    callback = function(ev)
+      active_bufs[ev.buf] = nil
     end,
   })
 end
@@ -286,4 +420,5 @@ end
 return {
   setup = setup,
   format_markdown_table = format_markdown_table,
+  format_markdown_table_all = format_markdown_table_all,
 }
